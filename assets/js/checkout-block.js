@@ -11,6 +11,7 @@
 	var settings = getSetting('debipro_data', {
 		title: 'Debi Payment',
 		description: '',
+		icon: '',
 		installment_options: [],
 		publishable_key: '',
 		supports: ['products'],
@@ -159,7 +160,7 @@
 
 		return createElement(
 			'div',
-			{ className: 'debipro-payment-fields', style: { padding: '16px !important' } },
+			{ className: 'debipro-payment-fields' },
 			settings.description
 				? createElement('p', { className: 'debipro-description' }, settings.description)
 				: null,
@@ -168,20 +169,14 @@
 					'p',
 					null,
 					createElement(
-						'label',
-						{ htmlFor: 'debipro-cuotas' },
-						(i18n.selectInstallments || 'Select the number of installments') + ' ',
-						createElement('span', { className: 'required' }, '*')
-					),
-					createElement(
 						'select',
 						{
 							id: 'debipro-cuotas',
+							className: 'debipro-installments-select',
 							value: quotas,
 							onChange: function (e) {
 								setQuotas(e.target.value);
 							},
-							style: { width: '100%', marginTop: '4px' },
 						},
 						selectChildren
 					)
@@ -195,11 +190,25 @@
 		);
 	}
 
+	function PaymentLabel() {
+		return createElement(
+			'span',
+			{ className: 'debipro-payment-label' },
+			settings.icon
+				? createElement('img', {
+					className: 'debipro-payment-icon',
+					src: settings.icon,
+					alt: settings.title,
+				})
+				: null,
+		);
+	}
+
 	registerPaymentMethod({
 		name: 'debipro',
-		label: settings.title,
+		label: createElement(PaymentLabel, null),
 		content: createElement(DebiFields, null),
-		edit: createElement('div', null, settings.title),
+		edit: createElement(PaymentLabel, null),
 		canMakePayment: function () {
 			return true;
 		},

@@ -38,17 +38,44 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         $this->id = 'debipro';
         $this->method_title = __('Debi Payment', 'debi-payment-for-woocommerce');
         $this->title = __('Debi Payment', 'debi-payment-for-woocommerce');
+        $this->icon = self::get_icon_url();
         $this->has_fields = true;
         $this->init_form_fields();
         $this->init_settings();
         $this->enabled = $this->get_option('enabled');
         $this->title = $this->get_option('title');
-        $this->description = $this->get_option('description');
         $this->secret_key = trim((string) $this->get_option('secret_key'));
         $this->publishable_key = trim((string) $this->get_option('publishable_key'));
 
         add_action('woocommerce_update_options_payment_gateways_' . $this->id, array($this, 'process_admin_options'));
         add_action('wp_enqueue_scripts', array($this, 'payment_scripts'));
+    }
+
+    /**
+     * Public URL for the Debi logo shown in checkout and payment settings.
+     *
+     * @return string
+     */
+    public static function get_icon_url()
+    {
+        return DEBIPRO_PLUGIN_URL . 'assets/images/debi-logo.svg';
+    }
+
+    /**
+     * Checkout description shown below the payment method title.
+     *
+     * Sandbox is inferred from the publishable key prefix (pk_test_…); production
+     * checkout shows no description.
+     *
+     * @return string
+     */
+    public function get_description()
+    {
+        if ('test' !== DEBIPRO_Keys::environment($this->publishable_key)) {
+            return '';
+        }
+
+        return __('Sandbox mode is enabled; no real charges are made.', 'debi-payment-for-woocommerce');
     }
 
     /**
