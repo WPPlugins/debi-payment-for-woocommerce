@@ -9,6 +9,7 @@ declare(strict_types=1);
 namespace DebiPro\Checkout;
 
 use Debi\DebiClient;
+use Debi\Exception\ExceptionInterface;
 use DebiPro\Infrastructure\DebiClientFactory;
 
 /**
@@ -20,13 +21,24 @@ use DebiPro\Infrastructure\DebiClientFactory;
  * browser by js.debi.pro (strict mode); confirmPaymentMethod() creates the
  * payment method server-side via the publishable key and returns its persistent
  * id directly — no server-side conversion step is needed. We chain two idempotent
- * API calls after that:
+ * API calls after that, plus a best-effort attach:
  *
- *   1. customers.create          (reused per logged-in WP user via `id_customer_debi`)
- *   2. paymentMethods.attach     (links the PM to the customer for recurring charges)
+ *   1. customers.create          (a fresh customer per order)
+ *   2. paymentMethods.attach     (best-effort; see below)
  *   3. subscriptions.create      (the installment plan, billed monthly)
  *
- * Idempotency keys are derived from the blog + order/user so a retried request
+ * Attach is attempted so the PM is linked to this order's customer when Debi
+ * allows it. If attach fails (e.g. the PM is already attached to another
+ * customer), we log and continue: subscriptions.create still receives
+ * `payment_method_id` + `customer_id`, matching the headless CDC path.
+ *
+ * The customer is never reused across orders. Debi customer ids are scoped to
+ * the Debi account behind the current site's secret key, so any cache that
+ * outlives that scope — user meta is network-global on multisite, and keys can
+ * be rotated or switched between sandbox and live — eventually sends an id that
+ * belongs to a different account and Debi rejects the subscription.
+ *
+ * Idempotency keys are derived from the blog + order so a retried request
  * (flaky network, double-submit) never creates a duplicate customer or a second
  * subscription for the same order.
  */
@@ -64,14 +76,15 @@ final class SubscriptionCreator {
 
 		$client  = DebiClientFactory::create();
 		$blog_id = (int) ( function_exists( 'get_current_blog_id' ) ? get_current_blog_id() : 1 );
-		$user_id = (int) $order->get_customer_id();
 
 		$order_id    = (int) $order->get_id();
-		$customer_id = self::resolve_customer( $client, $customer, $blog_id, $user_id, $order_id );
+		$customer_id = self::create_customer( $client, $customer, $blog_id, $order_id );
 
 		if ( '' === $customer_id ) {
 			throw new \RuntimeException( 'Could not register the Debi customer.' );
 		}
+
+		$order->update_meta_data( '_debipro_customer_id', $customer_id );
 
 		self::attach_payment_method( $client, $token, $customer_id, $blog_id, $order_id );
 
@@ -103,20 +116,12 @@ final class SubscriptionCreator {
 	}
 
 	/**
-	 * Return the Debi customer id, reusing a stored one for logged-in users
-	 * (user meta `id_customer_debi`) or creating a new customer keyed idempotently
-	 * so retries never duplicate it.
+	 * Create the Debi customer for this order, keyed idempotently to the order so
+	 * retries never duplicate it.
 	 *
 	 * @param array{name: string, email: string, identification_number?: string} $customer
 	 */
-	private static function resolve_customer( DebiClient $client, array $customer, int $blog_id, int $user_id, int $order_id ): string {
-		if ( $user_id > 0 ) {
-			$existing = get_user_meta( $user_id, 'id_customer_debi', true );
-			if ( is_string( $existing ) && '' !== trim( $existing ) ) {
-				return trim( $existing );
-			}
-		}
-
+	private static function create_customer( DebiClient $client, array $customer, int $blog_id, int $order_id ): string {
 		$params         = array(
 			'name'  => (string) ( $customer['name'] ?? '' ),
 			'email' => (string) ( $customer['email'] ?? '' ),
@@ -126,20 +131,12 @@ final class SubscriptionCreator {
 			$params['identification_number'] = $identification;
 		}
 
-		// Logged-in users get a stable per-user key; guests fall back to the order
-		// so a double-submit still resolves to one customer.
-		$idempotency_key = $user_id > 0
-			? sprintf( 'debipro-cust-%d-%d', $blog_id, $user_id )
-			: sprintf( 'debipro-cust-order-%d-%d', $blog_id, $order_id );
+		$created = $client->customers->create(
+			$params,
+			array( 'idempotency_key' => sprintf( 'debipro-cust-order-%d-%d', $blog_id, $order_id ) )
+		);
 
-		$created     = $client->customers->create( $params, array( 'idempotency_key' => $idempotency_key ) );
-		$customer_id = isset( $created->id ) ? (string) $created->id : '';
-
-		if ( '' !== $customer_id && $user_id > 0 ) {
-			update_user_meta( $user_id, 'id_customer_debi', $customer_id );
-		}
-
-		return $customer_id;
+		return isset( $created->id ) ? (string) $created->id : '';
 	}
 
 	/**
@@ -155,11 +152,33 @@ final class SubscriptionCreator {
 			: (int) gmdate( 'j' );
 	}
 
+	/**
+	 * Best-effort link of the payment method to this order's customer.
+	 *
+	 * Failures are swallowed: the subscription is still created with the raw
+	 * `payment_method_id`, which is enough for Debi to charge (CDC does the
+	 * same and never calls attach).
+	 */
 	private static function attach_payment_method( DebiClient $client, string $token, string $customer_id, int $blog_id, int $order_id ): void {
-		$client->paymentMethods->attach(
-			$token,
-			$customer_id,
-			array( 'idempotency_key' => sprintf( 'debipro-attach-%d-%d', $blog_id, $order_id ) )
-		);
+		try {
+			$client->paymentMethods->attach(
+				$token,
+				$customer_id,
+				array( 'idempotency_key' => sprintf( 'debipro-attach-%d-%d', $blog_id, $order_id ) )
+			);
+		} catch ( ExceptionInterface $e ) {
+			$message = sprintf(
+				'Debi payment method attach skipped for order %d (customer %s): %s',
+				$order_id,
+				$customer_id,
+				$e->getMessage()
+			);
+			if ( function_exists( 'wc_get_logger' ) ) {
+				wc_get_logger()->warning( $message, array( 'source' => 'debipro' ) );
+			} else {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+				error_log( '[debipro] ' . $message );
+			}
+		}
 	}
 }
