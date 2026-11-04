@@ -49,6 +49,53 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
 
         add_action('woocommerce_update_options_payment_gateways_' . $this->id, array($this, 'process_admin_options'));
         add_action('wp_enqueue_scripts', array($this, 'payment_scripts'));
+        add_action('rest_api_init', array($this, 'register_rest_routes'));
+    }
+
+    /**
+     * Public endpoint that recomputes installment plans for a product at an
+     * arbitrary amount, so the (blocks) checkout can refresh the cuotas selector
+     * live when the buyer edits a customer-defined amount — mirroring the headless
+     * frontend's /checkout/installments. Read-only; exposes nothing a buyer could
+     * not already see on the product page.
+     *
+     * @return void
+     */
+    public function register_rest_routes()
+    {
+        register_rest_route(
+            'debipro/v1',
+            '/installments',
+            array(
+                'methods'             => 'GET',
+                'permission_callback' => '__return_true',
+                'args'                => array(
+                    'product_id' => array(
+                        'required'          => true,
+                        'sanitize_callback' => 'absint',
+                    ),
+                    'amount'     => array(
+                        'required' => false,
+                    ),
+                ),
+                'callback'            => array($this, 'rest_installments'),
+            )
+        );
+    }
+
+    /**
+     * @param \WP_REST_Request $request
+     * @return \WP_REST_Response
+     */
+    public function rest_installments($request)
+    {
+        $product_id = (int) $request->get_param('product_id');
+        $amount_raw = $request->get_param('amount');
+        $amount     = (null === $amount_raw || '' === $amount_raw) ? null : (float) $amount_raw;
+
+        return rest_ensure_response(
+            array('options' => $this->installment_options_for_product($product_id, $amount))
+        );
     }
 
     /**
@@ -141,6 +188,10 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
             'installmentsLabel'    => __('Installments', 'debi-payment-for-woocommerce'),
             'installmentsRequired' => __('Please select the number of installments.', 'debi-payment-for-woocommerce'),
             'linkRequired'         => __('To enable this payment method, complete the linking process in the plugin settings.', 'debi-payment-for-woocommerce'),
+            'redirectNotice'       => __('You will be redirected to Debi to complete your payment securely.', 'debi-payment-for-woocommerce'),
+            'amountLabel'          => __('Amount', 'debi-payment-for-woocommerce'),
+            'monthlyAmountLabel'   => __('Monthly amount', 'debi-payment-for-woocommerce'),
+            'amountRequired'       => __('Please enter a valid amount.', 'debi-payment-for-woocommerce'),
         );
     }
 
@@ -155,7 +206,7 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         $financing = array(
             'product_id'       => 0,
             'product_title'    => '',
-            'type'             => DebiProFinancingType::Installment,
+            'type'             => DebiProSessionType::Installment,
             'monthly_interest' => 0.0,
             'surcharge'        => 0.0,
             'installments'     => null,
@@ -215,25 +266,54 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         }
 
         $financing = $this->get_cart_financing();
-        if ($financing['type'] === DebiProFinancingType::OneTimePayment) {
+        $amount    = (float) WC()->cart->total;
+
+        return $this->installment_options_for_product($financing['product_id'], $amount > 0 ? $amount : null);
+    }
+
+    /**
+     * Installment plan options for a product at a given amount, independent of the
+     * cart (so a REST request without a loaded cart can recompute plans live when
+     * the buyer edits a customer-defined amount). When $amount is null the
+     * product's own price is used as the base.
+     *
+     * @param int        $product_id
+     * @param float|null $amount Base amount before surcharge, or null for the product price.
+     * @return array<int, array{value:int, label:string}>
+     */
+    public function installment_options_for_product(int $product_id, ?float $amount = null): array
+    {
+        if ($product_id <= 0) {
             return [];
         }
 
-        $amount           = (float) WC()->cart->total;
-        $monthly_interest = $financing['monthly_interest'];
-        $surcharge        = $financing['surcharge'];
+        $pf = DEBIPRO_Product_Meta::get_product_financing($product_id, $this);
+
+        // Installment options only apply to installment products; every other
+        // session type (payment, subscription, mandate) has no cuotas selector.
+        if ($pf['type'] !== DebiProSessionType::Installment) {
+            return [];
+        }
+
+        if (null === $amount || $amount <= 0) {
+            $product = function_exists('wc_get_product') ? wc_get_product($product_id) : null;
+            $amount  = ($product && method_exists($product, 'get_price')) ? (float) $product->get_price() : 0.0;
+        }
+
+        $monthly_interest = $pf['monthly_interest'];
+        $surcharge        = $pf['surcharge'];
         $base_amount      = $amount * (1 + $surcharge / 100);
         $options          = array();
 
-        if (null !== $financing['installments']) {
+        if (null !== $pf['installments']) {
             $options[] = $this->format_installment_option(
-                $financing['installments'],
+                $pf['installments'],
                 $monthly_interest,
                 $surcharge,
                 $base_amount
             );
         } else {
-            for ($i = 1; $i <= $financing['max_installments']; $i++) {
+            for ($i = 1; $i <= $pf['max_installments']; $i++) {
                 $options[] = $this->format_installment_option($i, $monthly_interest, $surcharge, $base_amount);
             }
         }
@@ -303,13 +383,21 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
                 'type'        => 'title',
                 'description' => __('These apply when the product does not have its own configuration in the Debi tab.', 'debi-payment-for-woocommerce'),
             ),
-            'default_type' => array(
-                'title'   => __('Product type', 'debi-payment-for-woocommerce'),
+            'default_session_type' => array(
+                'title'   => __('Default checkout type', 'debi-payment-for-woocommerce'),
                 'type'    => 'select',
                 'default' => 'installment',
-                'options' => array(
-                    'installment' => __('Installment', 'debi-payment-for-woocommerce'),
-                    'one_time'    => __('One-time payment', 'debi-payment-for-woocommerce'),
+                'options' => DEBIPRO_Product_Meta::session_type_options(),
+            ),
+            'default_checkout_mode' => array(
+                'title'       => __('Default checkout mode', 'debi-payment-for-woocommerce'),
+                'type'        => 'select',
+                'default'     => 'embedded',
+                'desc_tip'    => true,
+                'description' => __('Embedded: the card is captured on this site. Redirect: the customer is sent to Debi\'s hosted checkout. Products can override this.', 'debi-payment-for-woocommerce'),
+                'options'     => array(
+                    'embedded' => __('Embedded', 'debi-payment-for-woocommerce'),
+                    'redirect' => __('Redirect', 'debi-payment-for-woocommerce'),
                 ),
             ),
             'default_monthly_interest_percentage' => array(
@@ -386,14 +474,14 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
                             <span class="debipro-test-result" data-result-for="webhook" role="status" aria-live="polite"></span>
                         </p>
                         <p class="description">
-                            <?php esc_html_e('Uses your secret key to create the endpoint at Debi (subscription.cancelled, subscription.finished) if it does not exist yet, and fills in the signing secret below. Save changes to persist it.', 'debi-payment-for-woocommerce'); ?>
+                            <?php esc_html_e('Uses your secret key to create the endpoint at Debi (payment.created, payment.updated, payment.retrying, payment.cancelled) if it does not exist yet, updates its events if stale, and fills in the signing secret below. Save changes to persist it.', 'debi-payment-for-woocommerce'); ?>
                         </p>
                     <?php else : ?>
                         <p class="description">
                             <?php
                             printf(
                                 /* translators: 1: production dashboard link, 2: testing dashboard link. */
-                                esc_html__('This site is not publicly reachable, so automatic setup is disabled. Add this URL as a webhook endpoint (events: subscription.cancelled, subscription.finished) in your Debi dashboard — Production: %1$s · Testing: %2$s — then paste its signing secret below.', 'debi-payment-for-woocommerce'),
+                                esc_html__('This site is not publicly reachable, so automatic setup is disabled. Add this URL as a webhook endpoint (events: payment.created, payment.updated, payment.retrying, payment.cancelled) in your Debi dashboard — Production: %1$s · Testing: %2$s — then paste its signing secret below.', 'debi-payment-for-woocommerce'),
                                 '<a href="https://debi.pro/dashboard/developers" target="_blank" rel="noopener noreferrer">debi.pro/dashboard/developers</a>',
                                 '<a href="https://debi-test.pro/dashboard/developers" target="_blank" rel="noopener noreferrer">debi-test.pro/dashboard/developers</a>'
                             );
@@ -480,12 +568,18 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         // navigates away without pressing "Save changes".
         self::update_gateway_setting('webhook_secret', $result['secret']);
 
+        $message = __('Existing webhook found; signing secret saved.', 'debi-payment-for-woocommerce');
+        if ( ! empty( $result['created'] ) ) {
+            $message = __('Webhook created and signing secret saved.', 'debi-payment-for-woocommerce');
+        } elseif ( ! empty( $result['updated'] ) ) {
+            $message = __('Existing webhook updated with payment events; signing secret saved.', 'debi-payment-for-woocommerce');
+        }
+
         wp_send_json_success(array(
             'secret'  => $result['secret'],
             'created' => (bool) $result['created'],
-            'message' => $result['created']
-                ? __('Webhook created and signing secret saved.', 'debi-payment-for-woocommerce')
-                : __('Existing webhook found; signing secret saved.', 'debi-payment-for-woocommerce'),
+            'updated' => ! empty( $result['updated'] ),
+            'message' => $message,
         ));
     }
 
@@ -662,13 +756,13 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
             return false;
         }
 
-        $type_key    = $this->get_field_key('default_type');
+        $type_key    = $this->get_field_key('default_session_type');
         $install_key = $this->get_field_key('default_installments');
         $max_key     = $this->get_field_key('default_max_installments');
-        $type        = isset($post_data[$type_key]) ? sanitize_text_field($post_data[$type_key]) : (string) $this->get_option('default_type', 'installment');
-        if (DebiProFinancingType::tryFrom($type) === null) {
-            $_POST[$type_key] = DebiProFinancingType::Installment->value;
-            $type             = DebiProFinancingType::Installment->value;
+        $type        = isset($post_data[$type_key]) ? sanitize_text_field($post_data[$type_key]) : (string) $this->get_option('default_session_type', 'installment');
+        if (DebiProSessionType::tryFrom($type) === null) {
+            $_POST[$type_key] = DebiProSessionType::Installment->value;
+            $type             = DebiProSessionType::Installment->value;
         }
 
         if ('installment' === $type) {
@@ -915,7 +1009,7 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
             'debipro-admin-installment-defaults',
             'debiproInstallmentDefaults',
             array(
-                'typeId'     => '#' . $gateway->get_field_key('default_type'),
+                'typeId'     => '#' . $gateway->get_field_key('default_session_type'),
                 'interestId' => '#' . $gateway->get_field_key('default_monthly_interest_percentage'),
                 'fixedId'    => '#' . $gateway->get_field_key('default_installments'),
                 'maxId'      => '#' . $gateway->get_field_key('default_max_installments'),
@@ -926,13 +1020,422 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         );
     }
 
+    /**
+     * Uniform Debi metadata for every checkout flow.
+     *
+     * Debi propagates this onto the produced payment/subscription, and the webhook
+     * reads it back to attribute the resource. product_id is the primary anchor:
+     * recurring-subscription charges have no pre-existing order, so the product is
+     * what every resource must carry to be mapped to a store product. order_id is
+     * included so the originating (signup) order can also be correlated directly.
+     *
+     * Keep this in sync with {@see \DebiPro\Checkout\DebiSessionCreator::build_params()},
+     * which emits the same key set for redirect-mode sessions.
+     *
+     * @param int $product_id The originating store product (0 when unknown).
+     * @return array<string, string>
+     */
+    public static function build_debi_metadata(\WC_Order $order, int $product_id): array
+    {
+        $metadata = array(
+            'blog_id'    => (string) (function_exists('get_current_blog_id') ? get_current_blog_id() : 1),
+            'order_id'   => (string) $order->get_id(),
+            'product_id' => (string) $product_id,
+        );
+        $wp_user_id = (int) $order->get_customer_id();
+        if ($wp_user_id > 0) {
+            $metadata['wp_user_id'] = (string) $wp_user_id;
+        }
+        return $metadata;
+    }
+
+    /**
+     * Redirect-mode checkout: create a Debi hosted session and send the buyer to it.
+     *
+     * The WooCommerce order already exists (pending); it is finalised when the
+     * payment webhook arrives, correlated by the session metadata (order_id).
+     *
+     * @param array{product_id:int,product_title:string,type:DebiProSessionType,monthly_interest:float,surcharge:float,installments:int|null,max_installments:int|null} $financing
+     * @return array{result:string,redirect:string}
+     * @throws \Exception On failure, so the checkout (classic and Blocks/Store API) surfaces a user-facing error.
+     */
+    private function process_redirect_payment(\WC_Order $order, array $financing)
+    {
+        $product_id    = (int) $financing['product_id'];
+        $amount_mode   = $product_id > 0 ? DEBIPRO_Product_Meta::get_amount_mode($product_id) : 'fixed';
+        $amount        = (float) $order->get_total() * (1 + $financing['surcharge'] / 100);
+        $is_installment = ($financing['type'] === DebiProSessionType::Installment);
+
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce before dispatching here.
+        $identification = isset($_POST['participant_id']) ? sanitize_text_field(wp_unslash($_POST['participant_id'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+
+        try {
+            $session = \DebiPro\Checkout\DebiSessionCreator::create(array(
+                'order'            => $order,
+                'amount'           => $amount,
+                'installments'     => $financing['installments'],
+                'max_installments' => $financing['max_installments'],
+                'editable_amount'  => ('editable' === $amount_mode),
+                'description'      => sprintf(
+                    'Order %d - Product %d - %s',
+                    (int) $order->get_id(),
+                    $product_id,
+                    (string) $financing['product_title']
+                ),
+                'success_url'      => $this->get_return_url($order),
+                'product_id'       => $product_id,
+                'wp_user_id'       => (int) $order->get_customer_id(),
+                'customer'         => array(
+                    'name'                  => $order->get_billing_last_name() . ', ' . $order->get_billing_first_name(),
+                    'email'                 => $order->get_billing_email(),
+                    'identification_number' => $identification,
+                ),
+            ));
+        } catch (\Debi\Exception\ExceptionInterface $e) {
+            $this->log_error('Debi session create failed for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('We could not start the payment. Please try again in a moment.', 'debi-payment-for-woocommerce'));
+        } catch (\Throwable $e) {
+            $this->log_error('Debi session error for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('We could not start the payment. Please try again in a moment.', 'debi-payment-for-woocommerce'));
+        }
+
+        // Installment sessions produce a subscription (a checkout plan); a plain
+        // payment session produces a single payment (projected like a one-off).
+        $origin = $is_installment
+            ? \DebiPro\Projection\OrderMeta::ORIGIN_INSTALLMENT_PLAN
+            : \DebiPro\Projection\OrderMeta::ORIGIN_DEBI_ONE_OFF_PAYMENT;
+
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::SESSION_ID, (string) $session->id);
+        if ($product_id > 0) {
+            $order->update_meta_data(\DebiPro\Projection\OrderMeta::PRODUCT_ID, $product_id);
+        }
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::FINAL_PRICE, (string) $amount);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::ORIGIN, $origin);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::PAYMENT_STATUS, \DebiPro\Projection\OrderMeta::STATUS_CURRENT);
+        $order->update_status('pending', __('Redirecting the customer to the Debi hosted checkout.', 'debi-payment-for-woocommerce'));
+        $order->save();
+
+        return array(
+            'result'   => 'success',
+            'redirect' => (string) $session->public_uri,
+        );
+    }
+
+    /**
+     * Embedded recurring-subscription checkout.
+     *
+     * Creates an open-ended Debi subscription (no installment count) and leaves
+     * the WooCommerce signup order on-hold. The first charge webhook fills this
+     * order (charge #1); later charges spawn one order each against the real
+     * product. The subscription is mirrored into the local table for fast
+     * membership queries.
+     *
+     * @param array{product_id:int,product_title:string,type:DebiProSessionType,monthly_interest:float,surcharge:float,installments:int|null,max_installments:int|null} $financing
+     * @return array{result:string,redirect:string}
+     * @throws \Exception On failure, so the checkout (classic and Blocks/Store API) surfaces a user-facing error.
+     */
+    private function process_subscription_payment(\WC_Order $order, array $financing, string $token)
+    {
+        $product_id  = (int) $financing['product_id'];
+        $amount_mode = $product_id > 0 ? DEBIPRO_Product_Meta::get_amount_mode($product_id) : 'fixed';
+        $base_amount = (float) $order->get_total() * (1 + $financing['surcharge'] / 100);
+        $amount      = $base_amount;
+
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce before dispatching here.
+        if ('editable' === $amount_mode) {
+            // Customer-defined amount: any positive value (no product-price floor).
+            $entered = self::read_editable_amount();
+            if ($entered <= 0) {
+                throw new \Exception(esc_html__('Please enter a valid amount.', 'debi-payment-for-woocommerce'));
+            }
+            $amount = $entered;
+        }
+        $identification = isset($_POST['participant_id']) ? sanitize_text_field(wp_unslash($_POST['participant_id'])) : '';
+        $last_four      = isset($_POST['debipro-card_last_four']) ? sanitize_text_field(wp_unslash($_POST['debipro-card_last_four'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+
+        $wp_user_id = (int) $order->get_customer_id();
+        $metadata   = self::build_debi_metadata($order, $product_id);
+
+        try {
+            $subscription = \DebiPro\Checkout\SubscriptionCreator::create(array(
+                'order'                => $order,
+                'payment_method_token' => $token,
+                'installments'         => 0, // open-ended recurring subscription
+                'installment_amount'   => $amount,
+                'description'          => sprintf(
+                    'Order %d - Product %d - %s',
+                    (int) $order->get_id(),
+                    $product_id,
+                    (string) $financing['product_title']
+                ),
+                'metadata'             => $metadata,
+                'customer'             => array(
+                    'name'                  => $order->get_billing_last_name() . ', ' . $order->get_billing_first_name(),
+                    'email'                 => $order->get_billing_email(),
+                    'identification_number' => $identification,
+                ),
+            ));
+            $subscription_id = (string) $subscription->id;
+        } catch (\Debi\Exception\RateLimitException $e) {
+            $this->log_error('Rate limit hit for subscription order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment service is temporarily busy. Please wait a moment and try again.', 'debi-payment-for-woocommerce'));
+        } catch (\Debi\Exception\ExceptionInterface $e) {
+            $this->log_error('Subscription create declined for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment was declined or could not be processed. Please check your card and try again.', 'debi-payment-for-woocommerce'));
+        } catch (\Throwable $e) {
+            $this->log_error('Subscription create failed for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('We could not process the payment. Please try again in a moment.', 'debi-payment-for-woocommerce'));
+        }
+
+        if ('' !== $last_four) {
+            $order->update_meta_data('_debipro_card_last_4_digits', $last_four);
+        }
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::SUBSCRIPTION_ID, $subscription_id);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::ORIGIN, \DebiPro\Projection\OrderMeta::ORIGIN_SUBSCRIPTION);
+        if ($product_id > 0) {
+            $order->update_meta_data(\DebiPro\Projection\OrderMeta::PRODUCT_ID, $product_id);
+        }
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::FINAL_PRICE, (string) $amount);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::PAYMENT_STATUS, \DebiPro\Projection\OrderMeta::STATUS_CURRENT);
+
+        // Local mirror for fast "active subscriptions" queries without a Debi
+        // round-trip. Map the full resource Debi returned, then pin the identity
+        // columns to the values we know authoritatively here (in case Debi did not
+        // echo the metadata we sent).
+        $mirror_row                = \DebiPro\Subscription\SubscriptionsTable::row_from_resource($subscription);
+        $mirror_row['product_id']  = $product_id;
+        $mirror_row['wp_user_id']  = $wp_user_id;
+        if ('' === (string) ($mirror_row['customer_id'] ?? '')) {
+            $mirror_row['customer_id'] = (string) $order->get_meta(\DebiPro\Projection\OrderMeta::CUSTOMER_ID);
+        }
+        \DebiPro\Subscription\SubscriptionsTable::upsert($mirror_row);
+
+        // Wait on-hold until the first charge arrives; the webhook fills this order
+        // as charge #1 (see OrderSync).
+        $order->update_status('on-hold', __('Debi subscription created; awaiting first charge.', 'debi-payment-for-woocommerce'));
+
+        if (function_exists('WC') && WC()->cart) {
+            WC()->cart->empty_cart();
+        }
+
+        $order->save();
+
+        return array(
+            'result'   => 'success',
+            'redirect' => $this->get_return_url($order),
+        );
+    }
+
+    /**
+     * Embedded mandate checkout: capture a payment method for future debits.
+     *
+     * No money moves at adhesion, so the WooCommerce order is completed at $0 as a
+     * record of the authorization. The merchant charges the mandate later,
+     * out-of-band; any such charge flows back as a normal payment webhook.
+     *
+     * @param array{product_id:int,product_title:string,type:DebiProSessionType,monthly_interest:float,surcharge:float,installments:int|null,max_installments:int|null} $financing
+     * @return array{result:string,redirect:string}
+     * @throws \Exception On failure, so the checkout (classic and Blocks/Store API) surfaces a user-facing error.
+     */
+    private function process_mandate_payment(\WC_Order $order, array $financing, string $token)
+    {
+        $product_id = (int) $financing['product_id'];
+
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce before dispatching here.
+        $identification = isset($_POST['participant_id']) ? sanitize_text_field(wp_unslash($_POST['participant_id'])) : '';
+        $last_four      = isset($_POST['debipro-card_last_four']) ? sanitize_text_field(wp_unslash($_POST['debipro-card_last_four'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+
+        $metadata = self::build_debi_metadata($order, $product_id);
+
+        try {
+            $mandate_id = \DebiPro\Checkout\MandateCreator::create(array(
+                'order'                => $order,
+                'payment_method_token' => $token,
+                'description'          => sprintf(
+                    'Mandate - Order %d - Product %d - %s',
+                    (int) $order->get_id(),
+                    $product_id,
+                    (string) $financing['product_title']
+                ),
+                'metadata'             => $metadata,
+                'customer'             => array(
+                    'name'                  => $order->get_billing_last_name() . ', ' . $order->get_billing_first_name(),
+                    'email'                 => $order->get_billing_email(),
+                    'identification_number' => $identification,
+                ),
+            ));
+        } catch (\Debi\Exception\RateLimitException $e) {
+            $this->log_error('Rate limit hit for mandate order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment service is temporarily busy. Please wait a moment and try again.', 'debi-payment-for-woocommerce'));
+        } catch (\Debi\Exception\ExceptionInterface $e) {
+            $this->log_error('Mandate create declined for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The card could not be authorized. Please check your card and try again.', 'debi-payment-for-woocommerce'));
+        } catch (\Throwable $e) {
+            $this->log_error('Mandate create failed for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('We could not set up the authorization. Please try again in a moment.', 'debi-payment-for-woocommerce'));
+        }
+
+        if ('' !== $last_four) {
+            $order->update_meta_data('_debipro_card_last_4_digits', $last_four);
+        }
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::MANDATE_ID, $mandate_id);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::ORIGIN, \DebiPro\Projection\OrderMeta::ORIGIN_MANDATE);
+        if ($product_id > 0) {
+            $order->update_meta_data(\DebiPro\Projection\OrderMeta::PRODUCT_ID, $product_id);
+        }
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::FINAL_PRICE, '0');
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::PAYMENT_STATUS, \DebiPro\Projection\OrderMeta::STATUS_PAID);
+
+        // Adhesion moves no money: zero the order so it reads as a $0 record.
+        foreach ($order->get_items() as $item) {
+            if (is_object($item) && method_exists($item, 'set_subtotal')) {
+                $item->set_subtotal('0');
+            }
+            if (is_object($item) && method_exists($item, 'set_total')) {
+                $item->set_total('0');
+            }
+            if (is_object($item) && method_exists($item, 'save')) {
+                $item->save();
+            }
+        }
+        if (method_exists($order, 'calculate_totals')) {
+            $order->calculate_totals(false);
+        } elseif (method_exists($order, 'set_total')) {
+            $order->set_total('0');
+        }
+
+        $order->update_status('completed', __('Debi mandate created; $0 adhesion.', 'debi-payment-for-woocommerce'));
+
+        if (function_exists('WC') && WC()->cart) {
+            WC()->cart->empty_cart();
+        }
+
+        $order->save();
+
+        return array(
+            'result'   => 'success',
+            'redirect' => $this->get_return_url($order),
+        );
+    }
+
+    /**
+     * Embedded one-off payment checkout.
+     *
+     * A plain `payment` product is a single charge, so this uses Debi's native
+     * payment primitive ({@see \DebiPro\Checkout\PaymentCreator}, backed by
+     * `payments.create`) instead of a single-charge subscription. The order is
+     * left on 'processing'; the payment webhook finalises it, correlated by the
+     * order_id carried in the payment metadata (or the stored payment id).
+     *
+     * @param array{product_id:int,product_title:string,type:DebiProSessionType,monthly_interest:float,surcharge:float,installments:int|null,max_installments:int|null} $financing
+     * @return array{result:string,redirect:string}
+     * @throws \Exception On failure, so the checkout (classic and Blocks/Store API) surfaces a user-facing error.
+     */
+    private function process_single_payment(\WC_Order $order, array $financing, string $token)
+    {
+        $product_id  = (int) $financing['product_id'];
+        $amount_mode = $product_id > 0 ? DEBIPRO_Product_Meta::get_amount_mode($product_id) : 'fixed';
+
+        // WooCommerce verifies the checkout nonce before dispatching here; we only
+        // read the tokenised card data js.debi.pro places into hidden fields.
+        // phpcs:disable WordPress.Security.NonceVerification.Missing
+        if ('editable' === $amount_mode) {
+            $entered = self::read_editable_amount();
+            if ($entered <= 0) {
+                throw new \Exception(esc_html__('Please enter a valid amount.', 'debi-payment-for-woocommerce'));
+            }
+            self::set_order_amount($order, $entered);
+        }
+        $identification = isset($_POST['participant_id']) ? sanitize_text_field(wp_unslash($_POST['participant_id'])) : '';
+        $last_four      = isset($_POST['debipro-card_last_four']) ? sanitize_text_field(wp_unslash($_POST['debipro-card_last_four'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+
+        $amount = (float) $order->get_total() * (1 + $financing['surcharge'] / 100);
+
+        try {
+            $payment = \DebiPro\Checkout\PaymentCreator::create(array(
+                'order'                => $order,
+                'payment_method_token' => $token,
+                'amount'               => $amount,
+                'description'          => sprintf(
+                    'Order %d - Product %d - %s',
+                    (int) $order->get_id(),
+                    $product_id,
+                    (string) $financing['product_title']
+                ),
+                // Uniform attribution: carry product_id (primary) + order_id so the
+                // payment webhook maps back like every other Debi flow.
+                'metadata'             => self::build_debi_metadata($order, $product_id),
+                'customer'             => array(
+                    'name'                  => $order->get_billing_last_name() . ', ' . $order->get_billing_first_name(),
+                    'email'                 => $order->get_billing_email(),
+                    'identification_number' => $identification,
+                ),
+            ));
+        } catch (\Debi\Exception\RateLimitException $e) {
+            $this->log_error('Rate limit hit for payment order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment service is temporarily busy. Please wait a moment and try again.', 'debi-payment-for-woocommerce'));
+        } catch (\Debi\Exception\ExceptionInterface $e) {
+            $this->log_error('Payment declined for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment was declined or could not be processed. Please check your card and try again.', 'debi-payment-for-woocommerce'));
+        } catch (\Throwable $e) {
+            $this->log_error('Payment failed for order ' . (int) $order->get_id() . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('We could not process the payment. Please try again in a moment.', 'debi-payment-for-woocommerce'));
+        }
+
+        $payment_id = (string) $payment->id;
+
+        if ('' !== $last_four) {
+            $order->update_meta_data('_debipro_card_last_4_digits', $last_four);
+        }
+        if ($product_id > 0) {
+            $order->update_meta_data(\DebiPro\Projection\OrderMeta::PRODUCT_ID, $product_id);
+        }
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::FINAL_PRICE, (string) $amount);
+        // Stored via the order data store (HPOS-safe): payment webhooks look the
+        // order up by payment id (or the order_id in the payment metadata).
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::PAYMENT_ID, $payment_id);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::ORIGIN, \DebiPro\Projection\OrderMeta::ORIGIN_DEBI_ONE_OFF_PAYMENT);
+        $order->update_meta_data(\DebiPro\Projection\OrderMeta::PAYMENT_STATUS, \DebiPro\Projection\OrderMeta::STATUS_CURRENT);
+        $order->save();
+
+        // Moving to 'processing' also reduces stock. The payment webhook later
+        // moves it to completed (payment approved) or cancelled (payment rejected).
+        $order->update_status('processing');
+
+        if (function_exists('WC') && WC()->cart) {
+            WC()->cart->empty_cart();
+        }
+
+        return array(
+            'result'   => 'success',
+            'redirect' => $this->get_return_url($order),
+        );
+    }
+
     public function process_payment($order_id)
     {
         $order = wc_get_order($order_id);
 
         if (!$order) {
-            wc_add_notice(__('Order not found.', 'debi-payment-for-woocommerce'), 'error');
-            return false;
+            throw new \Exception(esc_html__('Order not found.', 'debi-payment-for-woocommerce'));
+        }
+
+        $financing = $this->get_cart_financing();
+
+        // Redirect mode (payment / installment only): hand the buyer Debi's hosted
+        // checkout instead of capturing the card on-site. The order already exists
+        // (WooCommerce creates it before process_payment); the webhook finalises it
+        // later, correlated by the session metadata (order_id / product_id).
+        // Subscriptions and mandates always run embedded for now (their redirect
+        // sessions are a later addition).
+        if (DebiProSessionType::Subscription !== $financing['type']
+            && DebiProSessionType::Mandate !== $financing['type']
+            && 'redirect' === DEBIPRO_Product_Meta::get_checkout_mode((int) $financing['product_id'], $this)) {
+            return $this->process_redirect_payment($order, $financing);
         }
 
         // WooCommerce verifies the checkout nonce (woocommerce-process_checkout) before
@@ -946,7 +1449,23 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
             throw new \Exception(esc_html__('Please enter your card details before paying.', 'debi-payment-for-woocommerce'));
         }
 
-        $financing                  = $this->get_cart_financing();
+        // Recurring subscription (embedded): create an open-ended Debi subscription.
+        if (DebiProSessionType::Subscription === $financing['type']) {
+            return $this->process_subscription_payment($order, $financing, $token);
+        }
+
+        // Mandate (embedded): capture the payment method for future debits, no charge.
+        if (DebiProSessionType::Mandate === $financing['type']) {
+            return $this->process_mandate_payment($order, $financing, $token);
+        }
+
+        // One-off payment (embedded): a plain charge uses Debi's native payment
+        // (payments.create), not a single-charge subscription. Installments remain
+        // a subscription (count = N scheduled debits) and fall through below.
+        if (DebiProSessionType::Payment === $financing['type']) {
+            return $this->process_single_payment($order, $financing, $token);
+        }
+
         $max_inst                   = $financing['max_installments'];
         $cuotas_raw                 = isset($_POST['debipro-cuotas']) ? absint(wp_unslash($_POST['debipro-cuotas'])) : 0;
         $user_selected_installments = $cuotas_raw > 0 ? $cuotas_raw : 1;
@@ -956,6 +1475,21 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         }
 
         $installments       = self::resolve_installments($order, $user_selected_installments);
+
+        // Customer-defined amount (installment): the buyer-entered value replaces
+        // the order total so the charged amount and the WooCommerce order agree,
+        // then it feeds the installment plan exactly like a fixed price.
+        $amount_mode = $financing['product_id'] > 0
+            ? DEBIPRO_Product_Meta::get_amount_mode((int) $financing['product_id'])
+            : 'fixed';
+        if ('editable' === $amount_mode) {
+            $entered = self::read_editable_amount();
+            if ($entered <= 0) {
+                throw new \Exception(esc_html__('Please enter a valid amount.', 'debi-payment-for-woocommerce'));
+            }
+            self::set_order_amount($order, $entered);
+        }
+
         $base_amount        = (float) $order->get_total() * (1 + $financing['surcharge'] / 100);
         $final_price        = self::financed_total($base_amount, $installments, $financing['monthly_interest']);
         $installment_amount = self::resolve_installment_amount($final_price, $installments);
@@ -967,12 +1501,17 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         $order->update_meta_data('_debipro_final_price', $final_price);
         $order->update_meta_data('_debipro_installment_count', $installments);
         $order->update_meta_data('_debipro_installment_amount', $installment_amount);
+        // Record the originating product so every Debi order carries it in meta,
+        // uniform across payment / installment / subscription / mandate flows.
+        if ($financing['product_id'] > 0) {
+            $order->update_meta_data('_debipro_product_id', (int) $financing['product_id']);
+        }
         if ('' !== $last_four) {
             $order->update_meta_data('_debipro_card_last_4_digits', $last_four);
         }
 
         try {
-            $subscription_id = \DebiPro\Checkout\SubscriptionCreator::create(array(
+            $subscription    = \DebiPro\Checkout\SubscriptionCreator::create(array(
                 'order'                => $order,
                 'payment_method_token' => $token,
                 'installments'         => $installments,
@@ -983,6 +1522,9 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
                     $financing['product_id'],
                     $financing['product_title']
                 ),
+                // Uniform attribution: carry product_id (primary) + order_id so this
+                // installment plan maps back like every other Debi flow.
+                'metadata'             => self::build_debi_metadata($order, (int) $financing['product_id']),
                 'customer'             => array(
                     'name'                  => $order->get_billing_last_name() . ', ' . $order->get_billing_first_name(),
                     'email'                 => $order->get_billing_email(),
@@ -990,26 +1532,28 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
                 ),
             ));
         } catch (\Debi\Exception\RateLimitException $e) {
-            $this->log_error('Rate limit hit for order ' . (int) $order_id . ': ' . $e->getMessage());
-            wc_add_notice(__('The payment service is temporarily busy. Please wait a moment and try again.', 'debi-payment-for-woocommerce'), 'error');
-            return false;
+            $this->log_error('Rate limit hit for order ' . (int) $order_id . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment service is temporarily busy. Please wait a moment and try again.', 'debi-payment-for-woocommerce'));
         } catch (\Debi\Exception\ExceptionInterface $e) {
-            $this->log_error('Charge declined for order ' . (int) $order_id . ': ' . $e->getMessage());
-            wc_add_notice(__('The payment was declined or could not be processed. Please check your card and try again.', 'debi-payment-for-woocommerce'), 'error');
-            return false;
+            $this->log_error('Charge declined for order ' . (int) $order_id . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('The payment was declined or could not be processed. Please check your card and try again.', 'debi-payment-for-woocommerce'));
         } catch (\Throwable $e) {
-            $this->log_error('Charge failed for order ' . (int) $order_id . ': ' . $e->getMessage());
-            wc_add_notice(__('We could not process the payment. Please try again in a moment.', 'debi-payment-for-woocommerce'), 'error');
-            return false;
+            $this->log_error('Charge failed for order ' . (int) $order_id . ': ' . $this->describe_debi_error($e));
+            throw new \Exception(esc_html__('We could not process the payment. Please try again in a moment.', 'debi-payment-for-woocommerce'));
         }
 
-        // Stored via the order data store (HPOS-safe): the webhook handler looks
-        // the order up by this exact meta key.
+        $subscription_id = (string) $subscription->id;
+
+        // Stored via the order data store (HPOS-safe): payment webhooks look the
+        // order up by subscription id and recompute the payment projection.
         $order->update_meta_data('_debipro_subscription_id', $subscription_id);
+        $order->update_meta_data('_debipro_origin', 'installment_plan');
+        $order->update_meta_data('_debipro_payment_status', 'current');
         $order->save();
 
-        // Moving to 'processing' also reduces stock; the webhook later moves it
-        // to completed (subscription.finished) or cancelled (subscription.cancelled).
+        // Moving to 'processing' also reduces stock. Payment webhooks later move
+        // it to completed (Debi subscription finished ∧ paid ≥ target) or
+        // cancelled (Debi subscription cancelled).
         $order->update_status('processing');
 
         if (function_exists('WC') && WC()->cart) {
@@ -1033,6 +1577,35 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         if (function_exists('wc_get_logger')) {
             wc_get_logger()->error($message, array('source' => 'debipro'));
         }
+    }
+
+    /**
+     * Describe a Debi exception for logging.
+     *
+     * For a Debi API error the plain message is often generic (e.g. "Could not
+     * create session."); the actionable detail lives in the HTTP status, error
+     * code and per-field validation errors the SDK already captured. Append them
+     * so a failure can be diagnosed from the log alone, without reproducing the
+     * call. Non-API throwables fall back to their message.
+     *
+     * @param \Throwable $e
+     * @return string
+     */
+    private function describe_debi_error(\Throwable $e): string
+    {
+        $message = $e->getMessage();
+
+        if ($e instanceof \Debi\Exception\ApiErrorException) {
+            $message .= ' [http_status=' . $e->httpStatus . ']';
+            if (null !== $e->errorCode && '' !== $e->errorCode) {
+                $message .= ' [code=' . $e->errorCode . ']';
+            }
+            if (array() !== $e->validationErrors) {
+                $message .= ' [validation=' . wp_json_encode($e->validationErrors) . ']';
+            }
+        }
+
+        return $message;
     }
 
     /**
@@ -1079,6 +1652,32 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         return sprintf($text, $count, $quota_amount);
     }
 
+    /**
+     * Resolve the effective checkout UI mode for the current cart.
+     *
+     * Only payment / installment products have a redirect flow; subscriptions and
+     * mandates always run embedded for now (their redirect sessions are a later
+     * addition), so they keep the on-site card element. Shared by the classic
+     * payment_fields() and the Blocks integration so both render consistently.
+     *
+     * @return string 'redirect' | 'embedded'
+     */
+    public function get_cart_ui_checkout_mode(): string
+    {
+        $financing  = $this->get_cart_financing();
+        $product_id = (int) $financing['product_id'];
+
+        $checkout_mode = $product_id > 0
+            ? DEBIPRO_Product_Meta::get_checkout_mode($product_id, $this)
+            : 'embedded';
+
+        $ui_redirect = ('redirect' === $checkout_mode
+            && DebiProSessionType::Subscription !== $financing['type']
+            && DebiProSessionType::Mandate !== $financing['type']);
+
+        return $ui_redirect ? 'redirect' : 'embedded';
+    }
+
     public function payment_fields()
     {
         $financing           = $this->get_cart_financing();
@@ -1097,26 +1696,111 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
             <fieldset class="debipro-payment-fields">
                 <?php echo wp_kses_post($this->get_description()); ?>
 
-                <?php // checkout-classic.js renders the installment plan UI here, reading fresh data from data attributes. ?>
-                <div id="debipro-installment-ui"
-                     data-financing="<?php echo esc_attr($f_json); ?>"
-                     data-cart-total="<?php echo esc_attr($cart_total); ?>"
-                     data-installment-options="<?php echo esc_attr($options_json); ?>">
-                </div>
+                <?php
+                $product_id  = (int) $financing['product_id'];
+                $ui_redirect = ('redirect' === $this->get_cart_ui_checkout_mode());
 
-                <?php // js.debi.pro mounts the secure card element here (see assets/js/checkout-classic.js). ?>
-                <div id="debipro-card-element" class="debipro-card-element"></div>
-                <span id="debipro-card-errors" class="debipro-card-errors" role="alert" aria-live="polite"></span>
+                if ($ui_redirect) :
+                    ?>
+                    <p class="debipro-redirect-note">
+                        <?php esc_html_e('You will be redirected to Debi to complete your payment securely.', 'debi-payment-for-woocommerce'); ?>
+                    </p>
+                    <input type="hidden" id="debipro-checkout-mode" value="redirect" />
+                <?php else : ?>
+                    <?php
+                    // Editable-amount subscriptions let the customer choose how much to
+                    // pay each month, with the product price as the floor.
+                    $amount_mode = $product_id > 0
+                        ? DEBIPRO_Product_Meta::get_amount_mode($product_id)
+                        : 'fixed';
+                    if (DebiProSessionType::Subscription === $financing['type'] && 'editable' === $amount_mode) :
+                        ?>
+                        <p class="form-row form-row-wide debipro-subscription-amount-row">
+                            <label for="debipro-subscription-amount"><?php esc_html_e('Monthly amount', 'debi-payment-for-woocommerce'); ?></label>
+                            <input type="number" step="0.01" min="<?php echo esc_attr($cart_total); ?>"
+                                   id="debipro-subscription-amount" name="debipro-subscription-amount"
+                                   value="<?php echo esc_attr($cart_total); ?>" class="input-text" />
+                        </p>
+                    <?php endif; ?>
 
-                <input type="hidden" id="debipro-payment-method-token" name="debipro-payment_method_token" value="" />
-                <input type="hidden" id="debipro_card_last_4_digits" name="debipro-card_last_four" value="" />
-                <input type="hidden" id="debipro-cuotas" name="<?php echo esc_attr($this->id); ?>-cuotas" value="" />
+                    <?php // checkout-classic.js renders the installment plan UI here, reading fresh data from data attributes. ?>
+                    <div id="debipro-installment-ui"
+                         data-financing="<?php echo esc_attr($f_json); ?>"
+                         data-cart-total="<?php echo esc_attr($cart_total); ?>"
+                         data-installment-options="<?php echo esc_attr($options_json); ?>">
+                    </div>
+
+                    <?php // js.debi.pro mounts the secure card element here (see assets/js/checkout-classic.js). ?>
+                    <div id="debipro-card-element" class="debipro-card-element"></div>
+                    <span id="debipro-card-errors" class="debipro-card-errors" role="alert" aria-live="polite"></span>
+
+                    <input type="hidden" id="debipro-payment-method-token" name="debipro-payment_method_token" value="" />
+                    <input type="hidden" id="debipro_card_last_4_digits" name="debipro-card_last_four" value="" />
+                    <input type="hidden" id="debipro-cuotas" name="<?php echo esc_attr($this->id); ?>-cuotas" value="" />
+                    <input type="hidden" id="debipro-checkout-mode" value="embedded" />
+                <?php endif; ?>
 
                 <div class="clear"></div>
 
             </fieldset>
 
 <?php
+    }
+
+    /**
+     * Read the customer-defined amount posted by the checkout (blocks send
+     * `debipro-amount`; the classic subscription field is accepted as a fallback).
+     * No floor is applied — the caller validates it is positive.
+     *
+     * @return float
+     */
+    private static function read_editable_amount(): float
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce before dispatching to process_payment().
+        if (isset($_POST['debipro-amount'])) {
+            return (float) wp_unslash($_POST['debipro-amount']);
+        }
+        if (isset($_POST['debipro-subscription-amount'])) {
+            return (float) wp_unslash($_POST['debipro-subscription-amount']);
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+        return 0.0;
+    }
+
+    /**
+     * Force a (solo-product) order's total to a customer-defined amount by putting
+     * it on the first line and zeroing any others, then recalculating. Used for
+     * editable payment / installment products so the charged amount matches the
+     * WooCommerce order.
+     *
+     * @param \WC_Order $order
+     * @param float     $amount
+     * @return void
+     */
+    private static function set_order_amount(\WC_Order $order, float $amount): void
+    {
+        $first = true;
+        foreach ($order->get_items() as $item) {
+            if (! is_object($item)) {
+                continue;
+            }
+            $line = $first ? $amount : 0;
+            if (method_exists($item, 'set_subtotal')) {
+                $item->set_subtotal((string) $line);
+            }
+            if (method_exists($item, 'set_total')) {
+                $item->set_total((string) $line);
+            }
+            if (method_exists($item, 'save')) {
+                $item->save();
+            }
+            $first = false;
+        }
+        if (method_exists($order, 'calculate_totals')) {
+            $order->calculate_totals(false);
+        } elseif (method_exists($order, 'set_total')) {
+            $order->set_total((string) $amount);
+        }
     }
 
     /**
@@ -1142,10 +1826,10 @@ class DEBIPRO_Payment_Gateway extends WC_Payment_Gateway
         $financing      = \DEBIPRO_Product_Meta::get_product_financing( $product_id );
         $financing_type = $financing['type'];
 
-        if($financing_type == DebiProFinancingType::OneTimePayment)
+        if($financing_type == DebiProSessionType::Payment)
             return 1;
 
-        if($financing_type == DebiProFinancingType::Installment) {
+        if($financing_type == DebiProSessionType::Installment) {
             $fixed_installments = $financing['installments'];
             $max_installments   = $financing['max_installments'];
 
