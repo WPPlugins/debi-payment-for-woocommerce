@@ -10,6 +10,7 @@ namespace DebiPro\Webhook;
 
 use Debi\DebiClient;
 use DebiPro\Infrastructure\DebiClientFactory;
+use DebiPro\Payment\PaymentsTable;
 use DebiPro\Projection\OrderMeta;
 use DebiPro\Projection\OrderProjector;
 use DebiPro\Subscription\SubscriptionsTable;
@@ -25,13 +26,32 @@ final class OrderSync {
 	/** Cap the per-order processed-event log so meta cannot grow unbounded. */
 	private const MAX_PROCESSED_EVENTS = 50;
 
-	/** Payment event types that trigger a projection refresh. */
+	/**
+	 * Event types that trigger a projection refresh. Refund events carry the refunded
+	 * payment's id ({@see WebhookController::ids_from()}) and refresh that payment.
+	 */
 	public const PAYMENT_EVENTS = array(
 		'payment.created',
 		'payment.updated',
 		'payment.retrying',
 		'payment.cancelled',
 		'payment.approved', // present on some Debi API catalogues
+		'refund.created',
+		'refund.approved',
+		'refund.failed',
+	);
+
+	/**
+	 * Result codes for a delivery that could not be applied for a reason that may clear
+	 * on its own (Debi unreachable, lock held, order not created). The endpoint answers
+	 * 503 for these so Debi redelivers the event instead of it being lost until a reconcile.
+	 */
+	public const RETRYABLE_RESULTS = array(
+		'busy',
+		'client_error',
+		'fetch_failed',
+		'inbound_create_failed',
+		'mandate_order_failed',
 	);
 
 	/** @var callable():DebiClient|null */
@@ -59,12 +79,20 @@ final class OrderSync {
 		string $event_id,
 		string $type,
 		string $payment_id = '',
-		string $subscription_id = ''
+		string $subscription_id = '',
+		string $mandate_id = ''
 	): string {
 		// Subscription lifecycle events only refresh the local mirror table; they
 		// never create or move orders (charges do that, via payment events).
 		if ( 0 === strpos( $type, 'subscription.' ) ) {
 			return self::handle_subscription_event( $subscription_id );
+		}
+
+		// Mandate adhesions: materialize the $0 order for a mandate born from a
+		// hosted link. The embedded checkout already creates it synchronously, so
+		// this dedupes against that same order by mandate id.
+		if ( 0 === strpos( $type, 'mandate.' ) ) {
+			return self::handle_mandate_event( $type, $mandate_id );
 		}
 
 		if ( ! in_array( $type, self::PAYMENT_EVENTS, true ) ) {
@@ -97,6 +125,37 @@ final class OrderSync {
 			$payment_id = (string) $snapshot['payment']->id;
 		}
 
+		// A charge stamped for another site of a shared Debi account is that site's: it must
+		// not reach this site's orders, not even the checkout order a re-attributed
+		// subscription was born from.
+		$stamped_blog_id = BlogOwnership::stamped_blog_id(
+			$snapshot['subscription']->metadata ?? null,
+			$snapshot['payment']->metadata ?? null
+		);
+		if ( BlogOwnership::is_foreign( $stamped_blog_id, BlogOwnership::current_blog_id() ) ) {
+			self::sync_subscription_table( $snapshot['subscription'] );
+			return 'other_blog';
+		}
+
+		// Locating an order and creating it when missing is a check-then-act: two
+		// deliveries of one payment (payment.created + payment.updated, or retries)
+		// would both miss and both create an inbound order. Serialize per site.
+		$routed = SyncLock::for_current_blog()->run(
+			static function () use ( $event_id, $type, $payment_id, $subscription_id, $snapshot ): string {
+				return self::route_payment( $event_id, $type, $payment_id, $subscription_id, $snapshot );
+			}
+		);
+		return null === $routed ? 'busy' : $routed;
+	}
+
+	/**
+	 * Find (or create) the order a payment belongs to and project onto it. Must run
+	 * under {@see SyncLock}.
+	 *
+	 * @param array<string,mixed> $snapshot {@see DebiSnapshotFetcher::for_payment()}.
+	 * @return string Result code.
+	 */
+	private static function route_payment( string $event_id, string $type, string $payment_id, string $subscription_id, array $snapshot ): string {
 		// 1. Embedded / already-correlated checkout plan (order carries the sub id).
 		$checkout = '' !== $subscription_id
 			? OrderLocator::find_checkout_by_subscription( $subscription_id )
@@ -198,9 +257,6 @@ final class OrderSync {
 	 * @return string Result code.
 	 */
 	public static function reproject_order( \WC_Order $order ): string {
-		$subscription_id = (string) $order->get_meta( OrderMeta::SUBSCRIPTION_ID );
-		$payment_id      = (string) $order->get_meta( OrderMeta::PAYMENT_ID );
-
 		try {
 			$client = self::client();
 		} catch ( \Throwable $e ) {
@@ -208,27 +264,69 @@ final class OrderSync {
 		}
 
 		try {
-			if ( OrderMeta::is_checkout_plan( $order ) && '' !== $subscription_id ) {
-				$subscription = $client->subscriptions->retrieve( $subscription_id );
-				$status       = isset( $subscription->status ) ? (string) $subscription->status : '';
-				$payments     = DebiSnapshotFetcher::list_payments_for_subscription( $client, $subscription_id );
-				return OrderProjector::apply( $order, $status, $payments, 'Debi reconcile. ' );
-			}
-
-			$snapshot = DebiSnapshotFetcher::for_payment( $client, $payment_id, $subscription_id );
-			$payments = array();
-			if ( $snapshot['payment'] ) {
-				$payments[] = DebiSnapshotFetcher::payment_row( $snapshot['payment'] );
-			}
-			return OrderProjector::apply(
-				$order,
-				$snapshot['subscription_status'],
-				$payments,
-				'Debi reconcile. '
-			);
+			$fetched = self::fetch_order_payments( $client, $order );
+			self::mirror_payments( $order, $fetched['payments'] );
+			return OrderProjector::apply( $order, $fetched['subscription_status'], $fetched['payments'], 'Debi reconcile. ' );
 		} catch ( \Throwable $e ) {
 			self::log( 'Reproject failed for order: ' . $e->getMessage() );
 			return 'fetch_failed';
+		}
+	}
+
+	/**
+	 * Refresh only the payments mirror for an order from live Debi data: no projection
+	 * meta, no status change, no `debipro_payment_projected` action. Backs
+	 * `wp debipro sync-payments`, which fills the mirror for orders projected before it
+	 * existed.
+	 *
+	 * @return int Payments mirrored.
+	 * @throws \Throwable When the Debi client cannot be built or Debi cannot be reached.
+	 */
+	public static function mirror_order_payments( \WC_Order $order ): int {
+		$payments = self::fetch_order_payments( self::client(), $order )['payments'];
+		self::mirror_payments( $order, $payments );
+		return count( $payments );
+	}
+
+	/**
+	 * The live Debi payments that belong to an order: every charge of the subscription
+	 * for a checkout plan, just the order's own charge otherwise.
+	 *
+	 * @return array{subscription_status: string, payments: list<array<string, mixed>>}
+	 */
+	private static function fetch_order_payments( DebiClient $client, \WC_Order $order ): array {
+		$subscription_id = (string) $order->get_meta( OrderMeta::SUBSCRIPTION_ID );
+		$payment_id      = (string) $order->get_meta( OrderMeta::PAYMENT_ID );
+
+		if ( OrderMeta::is_checkout_plan( $order ) && '' !== $subscription_id ) {
+			$subscription = $client->subscriptions->retrieve( $subscription_id );
+			return array(
+				'subscription_status' => isset( $subscription->status ) ? (string) $subscription->status : '',
+				'payments'            => DebiSnapshotFetcher::list_payments_for_subscription( $client, $subscription_id ),
+			);
+		}
+
+		$snapshot = DebiSnapshotFetcher::for_payment( $client, $payment_id, $subscription_id );
+		return array(
+			'subscription_status' => $snapshot['subscription_status'],
+			'payments'            => $snapshot['payment'] ? array( DebiSnapshotFetcher::payment_row( $snapshot['payment'] ) ) : array(),
+		);
+	}
+
+	/**
+	 * Best-effort upsert of the payments mirror for an order. Never fails the webhook
+	 * or the reconcile: the projection meta is still written either way.
+	 *
+	 * @param list<array<string, mixed>> $payments {@see DebiSnapshotFetcher::payment_row()} rows.
+	 */
+	private static function mirror_payments( \WC_Order $order, array $payments ): void {
+		$order_id = (int) $order->get_id();
+		foreach ( $payments as $row ) {
+			try {
+				PaymentsTable::upsert( $row, $order_id );
+			} catch ( \Throwable $e ) {
+				self::log( 'Payments table upsert failed: ' . $e->getMessage() );
+			}
 		}
 	}
 
@@ -280,6 +378,8 @@ final class OrderSync {
 				array_values( array_slice( $processed, -self::MAX_PROCESSED_EVENTS ) )
 			);
 		}
+
+		self::mirror_payments( $order, $payments );
 
 		return OrderProjector::apply(
 			$order,
@@ -408,6 +508,61 @@ final class OrderSync {
 	}
 
 	/**
+	 * Create the $0 adhesion order for a newly created mandate, idempotently.
+	 *
+	 * Only `mandate.created` materializes an order; other mandate events are no-ops
+	 * here. Dedupes against the order the embedded checkout (or a prior delivery)
+	 * already stamped with this mandate id, so each mandate yields exactly one order.
+	 * The product is read from the mandate metadata, which Debi propagates from the
+	 * link a hosted mandate was born from.
+	 *
+	 * @return string Result code.
+	 */
+	private static function handle_mandate_event( string $type, string $mandate_id ): string {
+		if ( 'mandate.created' !== $type ) {
+			return 'ignored';
+		}
+		if ( '' === $mandate_id ) {
+			return 'missing_mandate_id';
+		}
+
+		// Idempotency: the embedded checkout stamps MANDATE_ID synchronously, and a
+		// webhook redelivery would otherwise create a duplicate order.
+		if ( OrderLocator::find_by_mandate_id( $mandate_id ) ) {
+			return 'duplicate';
+		}
+
+		try {
+			$client = self::client();
+		} catch ( \Throwable $e ) {
+			return 'client_error';
+		}
+
+		try {
+			$mandate = $client->mandates->retrieve( $mandate_id );
+		} catch ( \Throwable $e ) {
+			self::log( 'Mandate fetch failed: ' . $e->getMessage() );
+			return 'fetch_failed';
+		}
+
+		if ( BlogOwnership::is_foreign( BlogOwnership::stamped_blog_id( $mandate->metadata ?? null ), BlogOwnership::current_blog_id() ) ) {
+			return 'other_blog';
+		}
+
+		$product_id = self::md_int( $mandate->metadata ?? null, 'product_id' );
+		if ( $product_id <= 0 ) {
+			self::log( sprintf( 'Debi mandate %s has no product metadata; ignoring.', $mandate_id ) );
+			return 'orphan_ignored';
+		}
+
+		if ( ! MandateOrderFactory::create_from_mandate( $mandate, $product_id ) ) {
+			return 'mandate_order_failed';
+		}
+
+		return 'mandate_order_created';
+	}
+
+	/**
 	 * Refresh the local subscriptions mirror from a subscription.* event.
 	 *
 	 * @return string Result code.
@@ -443,11 +598,22 @@ final class OrderSync {
 		if ( ! $subscription instanceof \Debi\Resource\Subscription ) {
 			return;
 		}
-		// Only mirror open-ended recurring subscriptions (memberships). Finite
-		// installment plans carry a `count` and are tracked as checkout-plan orders,
-		// not as subscriptions in this table.
+		// Checkout installment plans carry a `count` and no product metadata; they are
+		// tracked as checkout-plan orders, not in this table. A fixed-count subscription
+		// stamped with a product (e.g. a yearly fee created in Debi and then attributed)
+		// is mirrored like a membership.
 		$count = $subscription->count ?? null;
-		if ( null !== $count && (int) $count > 0 ) {
+		if ( null !== $count && (int) $count > 0 && self::md_int( $subscription->metadata ?? null, 'product_id' ) <= 0 ) {
+			return;
+		}
+		// Another site's subscription (shared Debi account) does not belong in this mirror;
+		// one re-attributed away from this site leaves it.
+		if ( BlogOwnership::is_foreign( BlogOwnership::stamped_blog_id( $subscription->metadata ?? null ), BlogOwnership::current_blog_id() ) ) {
+			try {
+				SubscriptionsTable::delete( (string) ( $subscription->id ?? '' ) );
+			} catch ( \Throwable $e ) {
+				self::log( 'Subscriptions table delete failed: ' . $e->getMessage() );
+			}
 			return;
 		}
 		try {

@@ -15,7 +15,7 @@
  * Plugin Name:       Debi Payment for WooCommerce
  * Plugin URI:        https://github.com/debipro/debi-payment-for-woocommerce
  * Description:       Official Debi payment gateway integration for WooCommerce. Accept credit cards with installments and automatic debit payments.
- * Version:           1.5.0
+ * Version:           1.7.1
  * Author:            DEBI
  * Author URI:        https://github.com/debipro
  * License:           GPL-2.0+
@@ -26,7 +26,6 @@
  * Requires PHP:      8.1
  * Requires Plugins:  woocommerce
  * WC requires at least: 3.0
- * Tested up to:      7.1
  * WC tested up to:   9.8
  */
 
@@ -42,7 +41,7 @@ if (!defined('DEBIPRO_PLUGIN_URL')) {
 	define('DEBIPRO_PLUGIN_URL', plugin_dir_url(__FILE__));
 }
 if (!defined('DEBIPRO_PLUGIN_VERSION')) {
-	define('DEBIPRO_PLUGIN_VERSION', '1.5.0');
+	define('DEBIPRO_PLUGIN_VERSION', '1.7.1');
 }
 if (!defined('DEBIPRO_PLUGIN_DIR')) {
 	define('DEBIPRO_PLUGIN_DIR', plugin_dir_path(__FILE__));
@@ -141,6 +140,8 @@ function debipro_add_payment_gateway($gateways) {
 	return $gateways;
 }
 
+register_deactivation_hook(__FILE__, array('DebiPro\\Webhook\\ReconcileScheduler', 'unschedule'));
+
 add_action('plugins_loaded', 'debipro_init_payment_gateway', 11);
 function debipro_init_payment_gateway() {
 	if (!class_exists('WC_Payment_Gateway')) {
@@ -170,14 +171,17 @@ function debipro_init_payment_gateway() {
 
 	\DebiPro\Admin\OrderActions::init();
 	\DebiPro\Admin\SubscriptionsPage::init();
+	\DebiPro\Webhook\ReconcileScheduler::init();
 	\DebiPro\Cli\ReconcileOrdersCommand::register();
 	\DebiPro\Cli\ReconcileSubscriptionsCommand::register();
 	\DebiPro\Cli\MigrateSessionTypesCommand::register();
 	\DebiPro\Cli\SetupWebhooksCommand::register();
+	\DebiPro\Cli\SyncPaymentsCommand::register();
 
-	// Ensure the local subscriptions mirror table exists / is up to date. Cheap
-	// (one option read) unless the schema version changed.
+	// Ensure the local subscriptions / payments mirror tables exist and are up to
+	// date. Cheap (one option read each) unless a schema version changed.
 	\DebiPro\Subscription\SubscriptionsTable::maybe_install();
+	\DebiPro\Payment\PaymentsTable::maybe_install();
 }
 
 /**
