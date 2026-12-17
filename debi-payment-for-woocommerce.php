@@ -15,7 +15,7 @@
  * Plugin Name:       Debi Payment for WooCommerce
  * Plugin URI:        https://github.com/debipro/debi-payment-for-woocommerce
  * Description:       Official Debi payment gateway integration for WooCommerce. Accept credit cards with installments and automatic debit payments.
- * Version:           1.7.1
+ * Version:           1.8.0
  * Author:            DEBI
  * Author URI:        https://github.com/debipro
  * License:           GPL-2.0+
@@ -41,7 +41,7 @@ if (!defined('DEBIPRO_PLUGIN_URL')) {
 	define('DEBIPRO_PLUGIN_URL', plugin_dir_url(__FILE__));
 }
 if (!defined('DEBIPRO_PLUGIN_VERSION')) {
-	define('DEBIPRO_PLUGIN_VERSION', '1.7.1');
+	define('DEBIPRO_PLUGIN_VERSION', '1.8.0');
 }
 if (!defined('DEBIPRO_PLUGIN_DIR')) {
 	define('DEBIPRO_PLUGIN_DIR', plugin_dir_path(__FILE__));
@@ -171,6 +171,7 @@ function debipro_init_payment_gateway() {
 
 	\DebiPro\Admin\OrderActions::init();
 	\DebiPro\Admin\SubscriptionsPage::init();
+	\DebiPro\Admin\PaymentsPage::init();
 	\DebiPro\Webhook\ReconcileScheduler::init();
 	\DebiPro\Cli\ReconcileOrdersCommand::register();
 	\DebiPro\Cli\ReconcileSubscriptionsCommand::register();
